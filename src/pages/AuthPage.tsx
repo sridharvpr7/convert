@@ -148,10 +148,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({ mode }) => {
 
     // ─────────────────────────────────────────────────────────
     // Windows Desktop Tauri Authentication Flow
-    // In Tauri Windows (Edge WebView2), embedded OAuth popups fail with
-    // "Failed to fetch" due to WebView2 origin CORS restrictions.
-    // We authenticate via external browser using OAuth 2.0 PKCE with
-    // localhost loopback callback (or secure server-assisted bridge).
+    // Direct RFC 8252 Authorization Code Flow with PKCE S256 & Localhost Loopback.
+    // In environments where Desktop Client ID is unset, falls back to server-assisted bridge.
     // ─────────────────────────────────────────────────────────
     if (isDesktop()) {
       setDesktopAuthInProgress(true);

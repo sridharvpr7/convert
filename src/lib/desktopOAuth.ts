@@ -27,7 +27,7 @@ export function getGoogleDesktopClientId(): string {
 /**
  * Encodes a buffer or array of bytes into a URL-safe Base64 string (no padding).
  */
-function base64UrlEncode(bytes: Uint8Array): string {
+export function base64UrlEncode(bytes: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < bytes.byteLength; i++) {
     binary += String.fromCharCode(bytes[i]);
@@ -41,7 +41,7 @@ function base64UrlEncode(bytes: Uint8Array): string {
 /**
  * Generates a cryptographically random, URL-safe string.
  */
-function generateRandomString(length = 64): string {
+export function generateRandomString(length = 64): string {
   const bytes = new Uint8Array(length);
   window.crypto.getRandomValues(bytes);
   return base64UrlEncode(bytes).slice(0, length);
@@ -50,7 +50,7 @@ function generateRandomString(length = 64): string {
 /**
  * Computes PKCE code_challenge from code_verifier using SHA-256.
  */
-async function generateCodeChallenge(verifier: string): Promise<string> {
+export async function generateCodeChallenge(verifier: string): Promise<string> {
   const encoder = new TextEncoder();
   const data = encoder.encode(verifier);
   const digest = await window.crypto.subtle.digest('SHA-256', data);
@@ -70,7 +70,7 @@ export async function loginWithGoogleDesktopPKCE(
     throw new Error(
       'Google Desktop OAuth Client ID is not configured.\n' +
       'Please create a "Desktop app" OAuth Client ID in Google Cloud Console ' +
-      'and add VITE_GOOGLE_DESKTOP_CLIENT_ID to your .env.local file.'
+      'and configure VITE_GOOGLE_DESKTOP_CLIENT_ID.'
     );
   }
 
@@ -83,7 +83,7 @@ export async function loginWithGoogleDesktopPKCE(
 
   // 2. Start native Rust localhost loopback listener on ephemeral port
   const { invoke } = await import('@tauri-apps/api/core');
-  
+
   const prepared = await invoke<{ port: number }>('start_oauth_listener');
   const port = prepared.port;
   const redirectUri = `http://127.0.0.1:${port}`;
@@ -165,6 +165,13 @@ export async function loginWithGoogleDesktopPKCE(
   if (!tokenRes.ok) {
     const errorData = await tokenRes.json().catch(() => ({}));
     const desc = errorData.error_description || errorData.error || 'Token exchange failed';
+    if (typeof desc === 'string' && desc.includes('client_secret is missing')) {
+      throw new Error(
+        'Google token exchange error: client_secret is missing. ' +
+        'The configured Google OAuth Client ID is registered as a "Web application" instead of a "Desktop app" in Google Cloud Console. ' +
+        'Desktop applications require a Google Cloud OAuth Client ID of type "Desktop app" to perform secretless PKCE code exchange.'
+      );
+    }
     throw new Error(`Google token exchange error: ${desc}`);
   }
 

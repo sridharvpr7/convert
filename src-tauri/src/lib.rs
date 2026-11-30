@@ -17,28 +17,30 @@ pub struct OAuthCallback {
 static OAUTH_LISTENER: Mutex<Option<TcpListener>> = Mutex::new(None);
 
 fn url_decode(s: &str) -> String {
-  let mut result = String::new();
-  let mut chars = s.chars();
-  while let Some(c) = chars.next() {
-    if c == '%' {
-      let h1 = chars.next().unwrap_or('0');
-      let h2 = chars.next().unwrap_or('0');
-      let hex_str = format!("{}{}", h1, h2);
-      if let Ok(byte) = u8::from_str_radix(&hex_str, 16) {
-        result.push(byte as char);
+  let mut result = Vec::new();
+  let bytes = s.as_bytes();
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] == b'%' && i + 2 < bytes.len() {
+      if let Ok(b) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..=i + 2]).unwrap_or(""), 16) {
+        result.push(b);
+        i += 3;
+        continue;
       }
-    } else if c == '+' {
-      result.push(' ');
-    } else {
-      result.push(c);
+    } else if bytes[i] == b'+' {
+      result.push(b' ');
+      i += 1;
+      continue;
     }
+    result.push(bytes[i]);
+    i += 1;
   }
-  result
+  String::from_utf8_lossy(&result).into_owned()
 }
 
 #[tauri::command]
 fn start_oauth_listener() -> Result<OAuthPrepared, String> {
-  // Bind to 127.0.0.1 on port 0 to allow OS to allocate an ephemeral free port
+  // Bind strictly to 127.0.0.1 on port 0 to allow the OS kernel to allocate an ephemeral free port
   let listener = TcpListener::bind("127.0.0.1:0")
     .map_err(|e| format!("Failed to bind to loopback address: {}", e))?;
 
@@ -88,11 +90,21 @@ async fn wait_for_oauth_callback(expected_state: String, timeout_seconds: u64) -
       let mut code: Option<String> = None;
       let mut state: Option<String> = None;
       let mut error: Option<String> = None;
+      let mut is_oauth_callback = false;
 
       if let Some(first_line) = req_str.lines().next() {
         if let Some(path_start) = first_line.find("GET /") {
           let path_part = &first_line[path_start + 4..];
           let uri = path_part.split_whitespace().next().unwrap_or("");
+
+          // Ignore favicon and asset requests, keep listener alive
+          if uri.starts_with("/favicon.ico") || uri == "/favicon.ico" {
+            let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(not_found.as_bytes());
+            let _ = stream.flush();
+            continue;
+          }
+
           if let Some(q_idx) = uri.find('?') {
             let query = &uri[q_idx + 1..];
             for pair in query.split('&') {
@@ -101,10 +113,13 @@ async fn wait_for_oauth_callback(expected_state: String, timeout_seconds: u64) -
                 let decoded = url_decode(v);
                 if k == "code" {
                   code = Some(decoded);
+                  is_oauth_callback = true;
                 } else if k == "state" {
                   state = Some(decoded);
+                  is_oauth_callback = true;
                 } else if k == "error" {
                   error = Some(decoded);
+                  is_oauth_callback = true;
                 }
               }
             }
@@ -112,14 +127,42 @@ async fn wait_for_oauth_callback(expected_state: String, timeout_seconds: u64) -
         }
       }
 
-      let html_body = if error.is_some() {
-        "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Sign-In Cancelled</title></head><body style='font-family:sans-serif;background:#0f1117;color:#fff;text-align:center;padding:50px;'><h2 style='color:#ef4444;'>Google Sign-In Cancelled</h2><p>You can close this tab and return to CONVET PULSE Desktop.</p></body></html>"
+      // If a non-OAuth request hit the port, ignore and keep waiting
+      if !is_oauth_callback {
+        let empty_res = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(empty_res.as_bytes());
+        let _ = stream.flush();
+        continue;
+      }
+
+      let (html_body, is_success) = if let Some(ref err_msg) = error {
+        (
+          format!("<!DOCTYPE html><html><head><meta charset='utf-8'><title>Sign-In Cancelled</title></head><body style='font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,sans-serif;background:#0f1117;color:#fff;text-align:center;padding:50px;'><h2 style='color:#ef4444;'>Google Sign-In Cancelled</h2><p>{}</p><p style='color:#9ca3af;font-size:14px;'>You can close this tab and return to CONVET PULSE Desktop.</p></body></html>", err_msg),
+          false
+        )
+      } else if let Some(ref received_state) = state {
+        if received_state != &expected_state {
+          (
+            "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Security Error</title></head><body style='font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,sans-serif;background:#0f1117;color:#fff;text-align:center;padding:50px;'><h2 style='color:#ef4444;'>Security Verification Failed</h2><p>OAuth state mismatch. Possible cross-site request forgery attempt.</p><p style='color:#9ca3af;font-size:14px;'>You can close this tab and return to CONVET PULSE Desktop.</p></body></html>".to_string(),
+            false
+          )
+        } else {
+          (
+            "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Authorization Received</title></head><body style='font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,sans-serif;background:#0f1117;color:#fff;text-align:center;padding:50px;'><h2 style='color:#3b82f6;'>✓ Authorization Received</h2><p>Returning to CONVET PULSE Desktop to complete sign-in...</p><p style='color:#9ca3af;font-size:14px;'>You can close this tab and return to the application.</p><script>setTimeout(function(){ window.close(); }, 2500);</script></body></html>".to_string(),
+            true
+          )
+        }
       } else {
-        "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Sign-In Successful</title></head><body style='font-family:sans-serif;background:#0f1117;color:#fff;text-align:center;padding:50px;'><h2 style='color:#10b981;'>✓ Sign-In Successful!</h2><p>Authentication complete. You can close this tab and return to CONVET PULSE Desktop.</p><script>setTimeout(function(){ window.close(); }, 1500);</script></body></html>"
+        (
+          "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Invalid Request</title></head><body style='font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,sans-serif;background:#0f1117;color:#fff;text-align:center;padding:50px;'><h2 style='color:#ef4444;'>Invalid OAuth Callback</h2><p>Missing state parameter.</p></body></html>".to_string(),
+          false
+        )
       };
 
+      let status_code = if is_success { "200 OK" } else { "400 Bad Request" };
       let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status_code,
         html_body.len(),
         html_body
       );
@@ -127,6 +170,7 @@ async fn wait_for_oauth_callback(expected_state: String, timeout_seconds: u64) -
       let _ = stream.write_all(response.as_bytes());
       let _ = stream.flush();
 
+      // Ensure listener is cleaned up immediately after handling callback
       let _ = cancel_oauth_listener();
 
       if let Some(err_msg) = error {
@@ -143,7 +187,7 @@ async fn wait_for_oauth_callback(expected_state: String, timeout_seconds: u64) -
       return Ok(OAuthCallback { code: received_code, state: received_state });
     }
 
-    std::thread::sleep(Duration::from_millis(150));
+    std::thread::sleep(Duration::from_millis(100));
   }
 }
 
