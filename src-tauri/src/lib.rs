@@ -96,7 +96,7 @@ async fn wait_for_oauth_callback(expected_state: String, timeout_seconds: u64) -
         if let Some(path_start) = first_line.find("GET /") {
           let path_part = &first_line[path_start + 4..];
           let uri = path_part.split_whitespace().next().unwrap_or("");
-          
+
           // Ignore favicon and asset requests, keep listener alive
           if uri.starts_with("/favicon.ico") || uri == "/favicon.ico" {
             let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -148,7 +148,7 @@ async fn wait_for_oauth_callback(expected_state: String, timeout_seconds: u64) -
           )
         } else {
           (
-            "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Sign-In Successful</title></head><body style='font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,sans-serif;background:#0f1117;color:#fff;text-align:center;padding:50px;'><h2 style='color:#10b981;'>✓ Sign-In Successful!</h2><p>Authentication complete. You can close this tab and return to CONVET PULSE Desktop.</p><script>setTimeout(function(){ window.close(); }, 1500);</script></body></html>".to_string(),
+            "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Authorization Received</title></head><body style='font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,sans-serif;background:#0f1117;color:#fff;text-align:center;padding:50px;'><h2 style='color:#3b82f6;'>✓ Authorization Received</h2><p>Returning to CONVET PULSE Desktop to complete sign-in...</p><p style='color:#9ca3af;font-size:14px;'>You can close this tab and return to the application.</p><script>setTimeout(function(){ window.close(); }, 2500);</script></body></html>".to_string(),
             true
           )
         }

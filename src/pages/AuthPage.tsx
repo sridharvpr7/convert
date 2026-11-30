@@ -17,6 +17,7 @@ import { apiClient } from '@/lib/api';
 import { isDesktop } from '@/lib/platform';
 import {
   loginWithGoogleDesktopPKCE,
+  getGoogleDesktopClientId,
   cancelDesktopOAuth,
 } from '@/lib/desktopOAuth';
 import { useAppStore } from '@/store/app.store';
@@ -147,8 +148,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({ mode }) => {
 
     // ─────────────────────────────────────────────────────────
     // Windows Desktop Tauri Authentication Flow
-    // Direct RFC 8252 Authorization Code Flow with PKCE S256
-    // and Localhost Loopback Listener (zero reliance on external bridge).
+    // Direct RFC 8252 Authorization Code Flow with PKCE S256 & Localhost Loopback.
+    // In environments where Desktop Client ID is unset, falls back to server-assisted bridge.
     // ─────────────────────────────────────────────────────────
     if (isDesktop()) {
       setDesktopAuthInProgress(true);
@@ -158,11 +159,55 @@ export const AuthPage: React.FC<AuthPageProps> = ({ mode }) => {
       setDesktopAuthAbort(abort);
 
       try {
-        const firebaseUser = await loginWithGoogleDesktopPKCE(
-          (statusText) => setDesktopAuthStatus(statusText),
-          abort.signal
-        );
-        const appUser = toAppUser(firebaseUser);
+        const desktopClientId = getGoogleDesktopClientId();
+        let appUser;
+
+        if (desktopClientId) {
+          // Direct Authorization Code Flow with PKCE S256 & Localhost Loopback Listener (RFC 8252)
+          const firebaseUser = await loginWithGoogleDesktopPKCE(
+            (statusText) => setDesktopAuthStatus(statusText),
+            abort.signal
+          );
+          appUser = toAppUser(firebaseUser);
+        } else {
+          // Server-assisted bridge session fallback
+          const session = await apiClient.initDesktopAuthSession();
+          if (!session.success || !session.sessionId || !session.pollToken || !session.authUrl) {
+            throw new Error(
+              session.error ||
+              'Desktop Google Sign-In requires configuring a Google Desktop Client ID (VITE_GOOGLE_DESKTOP_CLIENT_ID).'
+            );
+          }
+
+          setDesktopSessionInfo({ sessionId: session.sessionId, pollToken: session.pollToken });
+
+          const { openUrl } = await import('@tauri-apps/plugin-opener');
+          await openUrl(session.authUrl);
+
+          setDesktopAuthStatus('Waiting for Google Sign-In in your browser...');
+
+          const result = await apiClient.pollDesktopAuthSession(
+            session.sessionId,
+            session.pollToken,
+            (statusText) => setDesktopAuthStatus(statusText),
+            abort.signal
+          );
+
+          if (!result.success || !result.idToken) {
+            throw new Error(result.error || 'Google Sign-In was cancelled or timed out.');
+          }
+
+          setDesktopAuthStatus('Connecting desktop session...');
+
+          const auth = requireFirebaseAuth();
+          const credential = GoogleAuthProvider.credential(
+            result.idToken,
+            result.accessToken || undefined
+          );
+          const userCredential = await signInWithCredential(auth, credential);
+          appUser = toAppUser(userCredential.user);
+        }
+
         setUser(appUser);
 
         apiClient.notifyLogin({
@@ -239,7 +284,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ mode }) => {
     >
       {/* Left: branding panel */}
       <div
-        className="hidden lg:flex flex-col justify-between p-12 w-[420px] flex-shrink-0"
+        className="hidden lg:flex flex-col justify-between p-12 pt-20 w-[420px] flex-shrink-0"
         style={{ backgroundColor: 'var(--surface)', borderRight: '1px solid var(--border)' }}
       >
         <Link to="/">
@@ -278,7 +323,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ mode }) => {
       </div>
 
       {/* Right: form panel */}
-      <div className="flex-1 flex items-center justify-center p-6">
+      <div className="flex-1 flex items-center justify-center p-6 pt-16 sm:p-6">
         <div className="w-full max-w-md">
           {/* Mobile logo */}
           <div className="flex justify-center mb-8 lg:hidden">

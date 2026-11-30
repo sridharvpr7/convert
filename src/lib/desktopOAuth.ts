@@ -165,6 +165,13 @@ export async function loginWithGoogleDesktopPKCE(
   if (!tokenRes.ok) {
     const errorData = await tokenRes.json().catch(() => ({}));
     const desc = errorData.error_description || errorData.error || 'Token exchange failed';
+    if (typeof desc === 'string' && desc.includes('client_secret is missing')) {
+      throw new Error(
+        'Google token exchange error: client_secret is missing. ' +
+        'The configured Google OAuth Client ID is registered as a "Web application" instead of a "Desktop app" in Google Cloud Console. ' +
+        'Desktop applications require a Google Cloud OAuth Client ID of type "Desktop app" to perform secretless PKCE code exchange.'
+      );
+    }
     throw new Error(`Google token exchange error: ${desc}`);
   }
 
