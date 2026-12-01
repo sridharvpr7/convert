@@ -4,24 +4,88 @@
 // Authenticates into Firebase Auth using signInWithCredential().
 // ============================================================
 
-import { GoogleAuthProvider, signInWithCredential, type User as FirebaseUser } from 'firebase/auth';
-import { requireFirebaseAuth } from './firebase';
+import type { User as FirebaseUser } from 'firebase/auth';
+
+export const GOOGLE_OAUTH_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
+export const GOOGLE_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 
 export interface OAuthTokens {
   id_token: string;
   access_token: string;
 }
 
+export type DesktopOAuthEnv = Record<string, string | undefined>;
+
+export interface DesktopTokenExchangeInput {
+  clientId: string;
+  clientSecret: string;
+  code: string;
+  codeVerifier: string;
+  redirectUri: string;
+}
+
+export interface DesktopOAuthDeps {
+  env?: DesktopOAuthEnv;
+  invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  openUrl?: (url: string) => Promise<void>;
+  fetchImpl?: typeof fetch;
+  authenticateFirebase?: (idToken: string, accessToken?: string) => Promise<FirebaseUser>;
+}
+
 /**
  * Returns the configured Google Desktop Client ID from environment variables.
  */
-export function getGoogleDesktopClientId(): string {
-  const env = import.meta.env;
-  return (
-    env.VITE_GOOGLE_DESKTOP_CLIENT_ID ||
-    env.VITE_GOOGLE_CLIENT_ID ||
-    ''
-  ).trim();
+export function getGoogleDesktopClientId(env?: DesktopOAuthEnv): string {
+  if (env) {
+    const raw = env.VITE_GOOGLE_DESKTOP_CLIENT_ID || env.VITE_GOOGLE_CLIENT_ID || '';
+    return typeof raw === 'string' ? raw.trim() : '';
+  }
+  const viteRaw =
+    import.meta.env &&
+    (import.meta.env.VITE_GOOGLE_DESKTOP_CLIENT_ID || import.meta.env.VITE_GOOGLE_CLIENT_ID || '');
+  return typeof viteRaw === 'string' ? viteRaw.trim() : '';
+}
+
+/**
+ * Returns the configured Google Desktop Client Secret from environment variables.
+ * Exclusively reads VITE_GOOGLE_DESKTOP_CLIENT_SECRET to prevent confidential Web OAuth secrets
+ * from being used in desktop builds.
+ */
+export function getGoogleDesktopClientSecret(env?: DesktopOAuthEnv): string {
+  if (env) {
+    const raw = env.VITE_GOOGLE_DESKTOP_CLIENT_SECRET || '';
+    return typeof raw === 'string' ? raw.trim() : '';
+  }
+  const viteRaw =
+    import.meta.env && typeof import.meta.env.VITE_GOOGLE_DESKTOP_CLIENT_SECRET === 'string'
+      ? import.meta.env.VITE_GOOGLE_DESKTOP_CLIENT_SECRET
+      : '';
+  return viteRaw.trim();
+}
+
+/**
+ * Validates that both the Google Desktop OAuth Client ID and Desktop Client Secret
+ * are configured before starting the loopback listener or opening the system browser.
+ */
+export function validateDesktopOAuthConfig(config: {
+  clientId: string;
+  clientSecret: string;
+}): void {
+  if (!config.clientId.trim()) {
+    throw new Error(
+      'Google Desktop OAuth Client ID is not configured.\n' +
+      'Please create a "Desktop app" OAuth Client ID in Google Cloud Console ' +
+      'and configure VITE_GOOGLE_DESKTOP_CLIENT_ID.'
+    );
+  }
+
+  if (!config.clientSecret.trim()) {
+    throw new Error(
+      'Google Desktop OAuth Client Secret is not configured.\n' +
+      'Windows Google Sign-In requires VITE_GOOGLE_DESKTOP_CLIENT_SECRET from your Google Cloud "Desktop app" OAuth credential. ' +
+      'Configure VITE_GOOGLE_DESKTOP_CLIENT_SECRET in GitHub Actions secrets or .env.local before building.'
+    );
+  }
 }
 
 /**
@@ -43,7 +107,7 @@ export function base64UrlEncode(bytes: Uint8Array): string {
  */
 export function generateRandomString(length = 64): string {
   const bytes = new Uint8Array(length);
-  window.crypto.getRandomValues(bytes);
+  globalThis.crypto.getRandomValues(bytes);
   return base64UrlEncode(bytes).slice(0, length);
 }
 
@@ -53,8 +117,92 @@ export function generateRandomString(length = 64): string {
 export async function generateCodeChallenge(verifier: string): Promise<string> {
   const encoder = new TextEncoder();
   const data = encoder.encode(verifier);
-  const digest = await window.crypto.subtle.digest('SHA-256', data);
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', data);
   return base64UrlEncode(new Uint8Array(digest));
+}
+
+/**
+ * Constructs the Google OAuth 2.0 authorization URL with PKCE S256 parameters.
+ * Never includes client_secret in browser-facing URLs.
+ */
+export function buildGoogleAuthorizationUrl(params: {
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  state: string;
+}): string {
+  const authParams = new URLSearchParams({
+    client_id: params.clientId.trim(),
+    redirect_uri: params.redirectUri.trim(),
+    response_type: 'code',
+    scope: 'openid email profile',
+    code_challenge: params.codeChallenge,
+    code_challenge_method: 'S256',
+    state: params.state,
+    prompt: 'select_account',
+  });
+
+  return `${GOOGLE_OAUTH_AUTH_URL}?${authParams.toString()}`;
+}
+
+/**
+ * Constructs the application/x-www-form-urlencoded payload for Google's token endpoint.
+ * Enforces presence of both Desktop Client ID and Desktop Client Secret.
+ */
+export function buildGoogleTokenExchangeParams(
+  input: DesktopTokenExchangeInput
+): URLSearchParams {
+  validateDesktopOAuthConfig({
+    clientId: input.clientId,
+    clientSecret: input.clientSecret,
+  });
+
+  if (!input.code.trim()) {
+    throw new Error('Authorization code is missing for Google token exchange.');
+  }
+  if (!input.codeVerifier.trim()) {
+    throw new Error('PKCE code_verifier is missing for Google token exchange.');
+  }
+  if (!input.redirectUri.trim()) {
+    throw new Error('Redirect URI is missing for Google token exchange.');
+  }
+
+  return new URLSearchParams({
+    client_id: input.clientId.trim(),
+    client_secret: input.clientSecret.trim(),
+    code: input.code,
+    code_verifier: input.codeVerifier,
+    grant_type: 'authorization_code',
+    redirect_uri: input.redirectUri.trim(),
+  });
+}
+
+/**
+ * Builds the fetch URL and RequestInit for Google OAuth authorization code token exchange.
+ */
+export function buildGoogleTokenExchangeRequest(input: DesktopTokenExchangeInput): {
+  url: string;
+  init: RequestInit;
+} {
+  const tokenParams = buildGoogleTokenExchangeParams(input);
+  return {
+    url: GOOGLE_OAUTH_TOKEN_URL,
+    init: {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: tokenParams.toString(),
+    },
+  };
+}
+
+/**
+ * Redacts the configured client secret if an upstream error message echoes it back.
+ */
+function redactSecret(message: string, clientSecret: string): string {
+  if (!clientSecret) return message;
+  return message.split(clientSecret).join('[REDACTED]');
 }
 
 /**
@@ -62,17 +210,14 @@ export async function generateCodeChallenge(verifier: string): Promise<string> {
  */
 export async function loginWithGoogleDesktopPKCE(
   onStatus?: (status: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  deps?: DesktopOAuthDeps
 ): Promise<FirebaseUser> {
-  const clientId = getGoogleDesktopClientId();
+  const clientId = getGoogleDesktopClientId(deps?.env);
+  const clientSecret = getGoogleDesktopClientSecret(deps?.env);
 
-  if (!clientId) {
-    throw new Error(
-      'Google Desktop OAuth Client ID is not configured.\n' +
-      'Please create a "Desktop app" OAuth Client ID in Google Cloud Console ' +
-      'and configure VITE_GOOGLE_DESKTOP_CLIENT_ID.'
-    );
-  }
+  // Validate configuration before opening loopback listener or launching external browser
+  validateDesktopOAuthConfig({ clientId, clientSecret });
 
   onStatus?.('Preparing secure loopback listener...');
 
@@ -82,7 +227,9 @@ export async function loginWithGoogleDesktopPKCE(
   const state = generateRandomString(32);
 
   // 2. Start native Rust localhost loopback listener on ephemeral port
-  const { invoke } = await import('@tauri-apps/api/core');
+  const invoke =
+    deps?.invoke ??
+    (await import('@tauri-apps/api/core')).invoke;
 
   const prepared = await invoke<{ port: number }>('start_oauth_listener');
   const port = prepared.port;
@@ -94,23 +241,19 @@ export async function loginWithGoogleDesktopPKCE(
   }
 
   // 3. Construct Google OAuth 2.0 Authorization URL
-  const authParams = new URLSearchParams({
-    client_id: clientId,
-    redirect_uri: redirectUri,
-    response_type: 'code',
-    scope: 'openid email profile',
-    code_challenge: codeChallenge,
-    code_challenge_method: 'S256',
-    state: state,
-    prompt: 'select_account',
+  const authUrl = buildGoogleAuthorizationUrl({
+    clientId,
+    redirectUri,
+    codeChallenge,
+    state,
   });
-
-  const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${authParams.toString()}`;
 
   onStatus?.('Opening default browser for Google Sign-In...');
 
   // 4. Open authorization URL in user's default system browser (Chrome/Edge/Firefox)
-  const { openUrl } = await import('@tauri-apps/plugin-opener');
+  const openUrl =
+    deps?.openUrl ??
+    (await import('@tauri-apps/plugin-opener')).openUrl;
   await openUrl(authUrl);
 
   onStatus?.('Waiting for Google Sign-In completion in your browser...');
@@ -146,30 +289,30 @@ export async function loginWithGoogleDesktopPKCE(
   onStatus?.('Exchanging authorization code...');
 
   // 7. Exchange authorization code for Google ID token and Access token
-  const tokenParams = new URLSearchParams({
-    client_id: clientId,
+  const { url: tokenUrl, init: tokenInit } = buildGoogleTokenExchangeRequest({
+    clientId,
+    clientSecret,
     code: callbackResult.code,
-    code_verifier: codeVerifier,
-    grant_type: 'authorization_code',
-    redirect_uri: redirectUri,
+    codeVerifier,
+    redirectUri,
   });
 
-  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: tokenParams.toString(),
-  });
+  const fetchImpl = deps?.fetchImpl ?? fetch;
+  const tokenRes = await fetchImpl(tokenUrl, tokenInit);
 
   if (!tokenRes.ok) {
     const errorData = await tokenRes.json().catch(() => ({}));
-    const desc = errorData.error_description || errorData.error || 'Token exchange failed';
-    if (typeof desc === 'string' && desc.includes('client_secret is missing')) {
+    const rawDesc =
+      typeof errorData.error_description === 'string' && errorData.error_description
+        ? errorData.error_description
+        : typeof errorData.error === 'string' && errorData.error
+          ? errorData.error
+          : 'Token exchange failed';
+    const desc = redactSecret(rawDesc, clientSecret);
+    if (desc.includes('client_secret is missing')) {
       throw new Error(
         'Google token exchange error: client_secret is missing. ' +
-        'The configured Google OAuth Client ID is registered as a "Web application" instead of a "Desktop app" in Google Cloud Console. ' +
-        'Desktop applications require a Google Cloud OAuth Client ID of type "Desktop app" to perform secretless PKCE code exchange.'
+        'Please ensure VITE_GOOGLE_DESKTOP_CLIENT_SECRET is configured in GitHub Actions secrets or .env.local.'
       );
     }
     throw new Error(`Google token exchange error: ${desc}`);
@@ -183,6 +326,14 @@ export async function loginWithGoogleDesktopPKCE(
   onStatus?.('Finalizing Firebase desktop session...');
 
   // 8. Authenticate into Firebase with GoogleAuthProvider.credential
+  if (deps?.authenticateFirebase) {
+    return deps.authenticateFirebase(tokens.id_token, tokens.access_token);
+  }
+
+  const [{ GoogleAuthProvider, signInWithCredential }, { requireFirebaseAuth }] = await Promise.all([
+    import('firebase/auth'),
+    import('./firebase'),
+  ]);
   const auth = requireFirebaseAuth();
   const credential = GoogleAuthProvider.credential(tokens.id_token, tokens.access_token);
   const userCredential = await signInWithCredential(auth, credential);
