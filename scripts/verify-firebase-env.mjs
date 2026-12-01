@@ -97,6 +97,15 @@ const WINDOWS_SPECIFIC_RULES = [
       reason: 'Client ID must end with .apps.googleusercontent.com',
     }),
   },
+  {
+    name: 'VITE_GOOGLE_DESKTOP_CLIENT_SECRET',
+    required: false,
+    description: 'Google OAuth 2.0 Desktop Client Secret (required by Google token endpoint for Desktop apps)',
+    validator: (val) => ({
+      valid: val.length >= 8 && !val.includes('placeholder'),
+      reason: 'Client Secret appears invalid or placeholder',
+    }),
+  },
 ];
 
 const rules = [
@@ -125,6 +134,11 @@ for (const rule of rules) {
       hasErrors = true;
       missingVars.push(rule.name);
       console.error(`  ❌ MISSING (REQUIRED): ${rule.name} — ${rule.description}`);
+    } else if (
+      rule.name === 'VITE_GOOGLE_DESKTOP_CLIENT_SECRET' &&
+      (targetPlatform === 'windows' || targetPlatform === 'all')
+    ) {
+      console.warn(`  ⚠️  MISSING (WINDOWS PKCE TOKEN EXCHANGE): ${rule.name} — ${rule.description}`);
     } else {
       console.log(`  ⚪ OMITTED (OPTIONAL): ${rule.name} — ${rule.description}`);
     }
