@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "CONVET PULSE",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "identifier": "com.sridharvpr.convetpulse",
   "build": {
     "frontendDist": "../dist",
@@ -52,7 +52,7 @@
     },
     "android": {
       "debugApplicationIdSuffix": ".debug",
-      "versionCode": 1000002
+      "versionCode": 1000003
     }
   }
 }
